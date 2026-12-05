@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, stat, utimes, writeFile } from "node:fs/promi
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { checkProfile, ensureTokenWrapper, migrateTranscript, probeLogin } from "./host.ts";
+import { checkProfile, ensureTokenWrapper, keychainItem, migrateTranscript, probeLogin, type KeychainReader } from "./host.ts";
 import { parseProfile, parseUsage, usageLine } from "./usage.ts";
 import { expandHome, normalizeApiKey, normalizeToken, slugify } from "./resolve.ts";
 
@@ -74,10 +74,13 @@ test("an API key wrapper exports ANTHROPIC_API_KEY and drops competing logins", 
   assert.equal(output, `${key}|unset|unset|unset\n`);
 });
 
+/** Tests never touch the real Keychain. */
+const noKeychain: KeychainReader = async () => null;
+
 test("checkProfile reads a config dir's login", async () => {
   const dir = await mkdtemp(join(tmpdir(), "claude-profiles-"));
   const offline = (async () => { throw new Error("offline"); }) as unknown as typeof fetch;
-  const facts = async (d: string) => { const { login, ...rest } = await checkProfile(d, null, offline); return rest; };
+  const facts = async (d: string) => { const { login, ...rest } = await checkProfile(d, null, offline, noKeychain); return rest; };
   assert.deepEqual(await facts(dir), { configDir: dir, exists: true, loggedIn: false, email: null });
   await writeFile(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "x" } }));
   await writeFile(join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "me@example.com" } }));
@@ -112,7 +115,7 @@ const USAGE = {
   limits: [{ kind: "session", percent: 37 }],
 };
 const PROFILE = {
-  account: { email: "me@example.com", has_claude_max: true, has_claude_pro: false },
+  account: { uuid: "acc-1", email: "me@example.com", has_claude_max: true, has_claude_pro: false },
   organization: { organization_type: "claude_max", rate_limit_tier: "default_claude_max_5x" },
 };
 
@@ -139,16 +142,82 @@ test("usage and profile parsing", () => {
   assert.deepEqual(parseUsage({ five_hour: { utilization: 140, resets_at: "garbage" } }), [
     { window: "5h", usedPercent: 100, resetsAt: null },
   ]);
-  assert.deepEqual(parseProfile(PROFILE), { email: "me@example.com", plan: "Max 5x" });
-  assert.deepEqual(parseProfile({ account: { has_claude_pro: true } }), { email: null, plan: "Pro" });
-  assert.deepEqual(parseProfile({ organization: { organization_type: "claude_team" } }), { email: null, plan: "Team" });
-  assert.deepEqual(parseProfile(null), { email: null, plan: null });
+  assert.deepEqual(parseProfile(PROFILE), { email: "me@example.com", plan: "Max 5x", accountKey: "anthropic:account:acc-1" });
+  assert.deepEqual(parseProfile({ account: { has_claude_pro: true } }), { email: null, plan: "Pro", accountKey: null });
+  assert.deepEqual(parseProfile({ organization: { organization_type: "claude_team" } }), { email: null, plan: "Team", accountKey: null });
+  assert.deepEqual(parseProfile(null), { email: null, plan: null, accountKey: null });
 
   const now = new Date("2026-11-24T12:00:00Z");
   const soon = usageLine({ window: "5h", usedPercent: 82, resetsAt: "2026-11-24T14:00:00Z" }, now);
   assert.match(soon, /^82% of 5h · resets \d\d:\d\d/);
   assert.match(usageLine({ window: "week", usedPercent: 51, resetsAt: "2026-11-29T00:00:00Z" }, now), /^51% of week · resets \w+ /);
   assert.equal(usageLine({ window: "5h", usedPercent: 5, resetsAt: null }, now), "5% of 5h");
+  assert.equal(usageLine({ window: "week", usedPercent: 12, resetsAt: null, model: "Opus" }, now), "12% of Opus week");
+});
+
+test("per-model weekly windows: every model in limits, model_scoped only as a fallback", () => {
+  const weekly = (name: string, percent: unknown) => ({ kind: "weekly_scoped", scope: { model: { display_name: name } }, percent, resets_at: "2026-12-11T03:59:59Z" });
+  const windows = parseUsage({
+    five_hour: { utilization: 1, resets_at: null },
+    seven_day: { utilization: 14, resets_at: null },
+    limits: [{ kind: "session", percent: 1 }, weekly("Opus", 22.6), weekly("Fable", 3), weekly("opus", 99), weekly("Sonnet", null), null],
+    model_scoped: [{ display_name: "Haiku", utilization: 50 }],
+  });
+  assert.deepEqual(windows?.map((w) => [w.window, w.model ?? null, w.usedPercent]), [
+    ["5h", null, 1],
+    ["week", null, 14],
+    ["week", "Opus", 23],
+    ["week", "Fable", 3],
+  ]);
+  assert.equal(windows?.[2]?.resetsAt, "2026-12-11T03:59:59.000Z");
+  const legacy = parseUsage({ seven_day: null, model_scoped: [{ display_name: "Opus", utilization: 40, resets_at: null }] });
+  assert.deepEqual(legacy, [{ window: "week", usedPercent: 40, resetsAt: null, model: "Opus" }]);
+});
+
+test("keychainItem names the item the way Claude Code does", () => {
+  // sha256("/home/me/.claude-work") starts 95e632f0.
+  assert.deepEqual(keychainItem("/home/me/.claude-work", "me"), { service: "Claude Code-credentials-95e632f0", account: "me" });
+  assert.deepEqual(keychainItem(undefined, "me"), { service: "Claude Code-credentials", account: "me" });
+  assert.deepEqual(keychainItem("", "me"), { service: "Claude Code-credentials", account: "me" });
+  assert.equal(keychainItem(undefined, "me; rm -rf").account, "claude-code-user");
+});
+
+test("checkProfile reads a macOS Keychain login when the config dir has no credentials file", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "claude-profiles-"));
+  const secret = "sk-ant-oat01-keychain-access-token";
+  const asked: { service: string; account: string }[] = [];
+  const keychain: KeychainReader = async (item) => {
+    asked.push(item);
+    return JSON.stringify({ claudeAiOauth: { accessToken: secret, refreshToken: "sk-ant-ort01-never-used", expiresAt: Date.now() + 60_000 } });
+  };
+  const { impl, calls } = fakeFetch({
+    "/api/oauth/profile": { status: 200, body: PROFILE },
+    "/api/oauth/usage": { status: 200, body: USAGE },
+  });
+  const result = await checkProfile(dir, null, impl, keychain);
+  assert.deepEqual(asked.map((item) => item.service), [keychainItem(dir).service]);
+  assert.equal(calls[0]?.headers.Authorization, `Bearer ${secret}`);
+  assert.equal(result.loggedIn, true);
+  assert.equal(result.login.verified, "ok");
+  assert.equal(result.login.accountKey, "anthropic:account:acc-1");
+  assert.equal(result.login.usage?.length, 2);
+  assert.ok(!JSON.stringify(result).includes("sk-ant-"));
+
+  // A credentials file wins, a token file skips both, and a missing dir asks nothing.
+  await writeFile(join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-file", expiresAt: Date.now() + 60_000 } }));
+  const fromFile = fakeFetch({ "/api/oauth/profile": { status: 200, body: PROFILE }, "/api/oauth/usage": { status: 200, body: USAGE } });
+  await checkProfile(dir, null, fromFile.impl, keychain);
+  assert.equal(fromFile.calls[0]?.headers.Authorization, "Bearer sk-ant-oat01-file");
+  const tokenFile = join(dir, "token");
+  await writeFile(tokenFile, "sk-ant-api03-wrapper-key\n");
+  await checkProfile(dir, tokenFile, fakeFetch({ "/v1/models": { status: 200 } }).impl, keychain);
+  await checkProfile(join(dir, "nope"), null, impl, keychain);
+  assert.equal(asked.length, 1);
+
+  // An unreadable or foreign item is no login.
+  const other = await mkdtemp(join(tmpdir(), "claude-profiles-"));
+  const garbage = await checkProfile(other, null, fakeFetch({}).impl, async () => "not json");
+  assert.equal(garbage.login.note, "No login found to check");
 });
 
 test("probeLogin: a config-dir login gets plan, email and usage", async () => {
@@ -173,7 +242,7 @@ test("probeLogin degrades quietly", async () => {
     "/api/oauth/usage": { status: 429, headers: { "retry-after": "3592" } },
   });
   assert.deepEqual(await probeLogin({ secret: "sk-ant-oat01-setup", expiresAt: null }, setupToken.impl), {
-    verified: "ok", note: null, email: null, plan: null, usage: null, retryAfterSec: 3592,
+    verified: "ok", note: null, email: null, plan: null, accountKey: null, usage: null, retryAfterSec: 3592,
   });
 
   // Revoked: 401 from the profile call, and no usage call after it.
@@ -193,7 +262,7 @@ test("probeLogin degrades quietly", async () => {
   const key = "sk-ant-api03-some-key";
   const keyOk = fakeFetch({ "/v1/models": { status: 200, body: { data: [] } } });
   assert.deepEqual(await probeLogin({ secret: key, expiresAt: null }, keyOk.impl), {
-    verified: "ok", note: null, email: null, plan: null, usage: null, retryAfterSec: null,
+    verified: "ok", note: null, email: null, plan: null, accountKey: null, usage: null, retryAfterSec: null,
   });
   assert.equal(keyOk.calls[0]?.headers["x-api-key"], key);
   const keyBad = fakeFetch({ "/v1/models": { status: 401 } });
@@ -213,15 +282,15 @@ test("checkProfile checks the wrapper's secret over the config dir's login", asy
   const tokenFile = join(dir, "token");
   await writeFile(tokenFile, "sk-ant-api03-wrapper-key\n");
   const { impl, calls } = fakeFetch({ "/v1/models": { status: 200 } });
-  const result = await checkProfile(dir, tokenFile, impl);
+  const result = await checkProfile(dir, tokenFile, impl, noKeychain);
   assert.equal(result.login.verified, "ok");
   assert.equal(calls[0]?.headers["x-api-key"], "sk-ant-api03-wrapper-key");
   // The config dir's email belongs to its own login, not to the wrapper's secret.
   await writeFile(join(dir, ".claude.json"), JSON.stringify({ oauthAccount: { emailAddress: "dir@example.com" } }));
-  assert.equal((await checkProfile(dir, tokenFile, fakeFetch({ "/v1/models": { status: 200 } }).impl)).email, null);
+  assert.equal((await checkProfile(dir, tokenFile, fakeFetch({ "/v1/models": { status: 200 } }).impl, noKeychain)).email, null);
 
   const dirLogin = fakeFetch({ "/api/oauth/profile": { status: 200, body: PROFILE }, "/api/oauth/usage": { status: 200, body: USAGE } });
-  const viaDir = await checkProfile(dir, null, dirLogin.impl);
+  const viaDir = await checkProfile(dir, null, dirLogin.impl, noKeychain);
   assert.equal(dirLogin.calls[0]?.headers.Authorization, "Bearer sk-ant-oat01-dir-login");
   assert.equal(viaDir.email, "me@example.com");
   assert.ok(!JSON.stringify(viaDir).includes("sk-ant-"));

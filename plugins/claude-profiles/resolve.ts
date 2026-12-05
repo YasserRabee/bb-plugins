@@ -20,8 +20,14 @@ export const profileSchema = z.object({
   // The stored secret is a Console API key (sk-ant-api…), not an OAuth token.
   // Absent on profiles saved before API keys existed.
   apiKey: z.boolean().optional(),
+  // Listed in bb's Provider usage card. Absent: shown unless the profile has a
+  // token or API key, which never report 5h/weekly usage.
+  showUsage: z.boolean().optional(),
 });
 export type Profile = z.infer<typeof profileSchema>;
+
+/** Whether bb's Provider usage card lists this profile. */
+export const showsUsage = (profile: Profile) => profile.showUsage ?? !profile.hasToken;
 
 /**
  * A `claude setup-token` token, with the line breaks a wrapped terminal adds

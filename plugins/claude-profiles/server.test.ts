@@ -9,7 +9,11 @@ const OK_LOGIN: LoginStatus = {
   note: null,
   email: "me@example.com",
   plan: "Max 5x",
-  usage: [{ window: "5h", usedPercent: 82, resetsAt: "2026-11-24T14:00:00.000Z" }],
+  accountKey: "anthropic:account:acc-1",
+  usage: [
+    { window: "5h", usedPercent: 82, resetsAt: "2026-11-24T14:00:00.000Z" },
+    { window: "week", usedPercent: 30, resetsAt: null, model: "Opus" },
+  ],
   retryAfterSec: null,
 };
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -23,6 +27,7 @@ function setup() {
   const sessions = new Map<string, string>();
   const hostCalls: { method: string; input: any }[] = [];
   const login: { current: LoginStatus } = { current: OK_LOGIN };
+  const hosts: { id: string; name: string; status?: string; type?: string }[] = [{ id: "host_a", name: "laptop" }];
   const { bb, harness } = createFakePluginHost({
     pluginId: "claude-profiles",
     experimental_callHostRpc: ({ method, input }) => {
@@ -59,13 +64,13 @@ function setup() {
         },
       },
       environments: { get: async () => ({ id: "env_1", hostId: "host_a" }) },
-      hosts: { list: async () => [{ id: "host_a", name: "laptop" }] },
+      hosts: { list: async () => hosts },
     } as any,
   });
   const rpc = (method: string, input: unknown) => harness.behavior.callRpc(method, input) as Promise<any>;
   const env = (threadId: string | null, projectId: string | null = "proj_1") =>
     harness.resolveProviderEnv("claude-code", { threadId, projectId, hostId: "host_a" });
-  return { bb, harness, rpc, env, metadata, threads, sessions, hostCalls, login };
+  return { bb, harness, rpc, env, metadata, threads, sessions, hostCalls, login, hosts };
 }
 
 test("threads pin to new-thread pick → fork source → project → global → machine login", async () => {
@@ -262,5 +267,114 @@ test("check tells revoked logins from missing files, and caches status for the p
   // A new secret drops the old status.
   await t.rpc("accounts_save", { id: "bot", label: "Bot", configDir: null, token: TOKEN });
   assert.equal((await t.rpc("accounts_list", null)).status.bot, undefined);
+  await t.harness.lifecycle.dispose();
+});
+
+test("Provider usage lists shown accounts per machine and reads their usage", async (ctx) => {
+  const t = setup();
+  await plugin(t.bb);
+  await t.rpc("accounts_save", { label: "Work", configDir: "~/.claude-work" });
+  await t.rpc("accounts_save", { label: "Bot", configDir: null, token: TOKEN });
+  await t.rpc("accounts_save", { label: "Console", configDir: null, apiKey: API_KEY });
+  t.hosts.push({ id: "host_b", name: "desktop" }, { id: "host_tmp", name: "sandbox", type: "ephemeral" });
+  const checks = () => t.hostCalls.filter((c) => c.method === "checkProfile").length;
+
+  // Listing reads stored data only; token and API key accounts are hidden by default.
+  const list = () => t.rpc("provider-usage.v1.listResources", {});
+  const { resources } = await list();
+  assert.deepEqual(resources, [
+    { id: '["host_a","work"]', accountKey: null, providerId: "claude-code", label: "Work", scope: { kind: "host", hostId: "host_a", hostName: "laptop" } },
+    { id: '["host_b","work"]', accountKey: null, providerId: "claude-code", label: "Work", scope: { kind: "host", hostId: "host_b", hostName: "desktop" } },
+  ]);
+  assert.equal(checks(), 0);
+
+  // First read checks that machine only; then the cache answers until refresh.
+  const get = (resourceId: string, refresh = false) => t.rpc("provider-usage.v1.getResource", { resourceId, refresh });
+  const first = await get('["host_a","work"]');
+  assert.equal(first.accountKey, "anthropic:account:acc-1");
+  assert.equal(first.usage.status, "ok");
+  assert.equal(first.usage.planLabel, "Max 5x");
+  assert.deepEqual(first.usage.windows.map((w: any) => [w.id, w.kind, w.label, w.model, w.usedPercent]), [
+    ["five-hour", "five-hour", "Current session", null, 82],
+    ["weekly:opus", "weekly", "Opus", "opus", 30],
+  ]);
+  assert.equal(checks(), 1);
+  assert.equal(t.hostCalls.at(-1)?.input.configDir, "/home/me/.claude-work");
+  await get('["host_a","work"]');
+  assert.equal(checks(), 1);
+  await get('["host_a","work"]', true);
+  assert.equal(checks(), 2);
+  // The account key is known now, so the card can merge it with the machine's own login.
+  assert.equal((await list()).resources[0].accountKey, "anthropic:account:acc-1");
+  // The same check feeds the picker's status.
+  assert.equal((await t.rpc("accounts_list", null)).status.work.usage[0].usedPercent, 82);
+
+  // An expired access token falls back to the last usage, marked by its older observedAt.
+  ctx.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  ctx.mock.timers.tick(10 * 60_000);
+  t.login.current = { ...OK_LOGIN, verified: "unknown", note: "Access token expired; Claude Code refreshes it on its next run", usage: null, plan: null, accountKey: null, email: null };
+  const stale = await get('["host_a","work"]');
+  assert.equal(stale.usage.status, "ok");
+  assert.ok(stale.observedAt < Date.now() - 5 * 60_000);
+  // With nothing saved it says so instead of showing 0%.
+  const never = await get('["host_b","work"]');
+  assert.equal(never.usage.status, "error");
+  assert.match(never.usage.message, /Access token expired/);
+
+  // Definite answers win over saved usage.
+  ctx.mock.timers.tick(10 * 60_000);
+  t.login.current = { ...OK_LOGIN, verified: "rejected", note: "Anthropic rejected this login: revoked or expired", usage: null };
+  assert.equal((await get('["host_a","work"]')).usage.status, "expired");
+  ctx.mock.timers.tick(10 * 60_000);
+  t.login.current = { ...OK_LOGIN, verified: "unknown", note: "No login found to check", usage: null, plan: null, accountKey: null, email: null };
+  assert.equal((await get('["host_a","work"]')).usage.status, "unauthenticated");
+
+  // A disconnected machine is not asked.
+  t.hosts[1]!.status = "disconnected";
+  const before = checks();
+  assert.match((await get('["host_b","work"]', true)).usage.message, /disconnected/);
+  assert.equal(checks(), before);
+
+  // Show and hide from the CLI; a hidden or unknown resource is gone.
+  const shown = await t.harness.runCli(["show-usage", "console", "on"]);
+  assert.equal(shown.exitCode, 0);
+  assert.deepEqual((await list()).resources.map((r: any) => r.label), ["Work", "Console", "Work", "Console"]);
+  t.login.current = { ...OK_LOGIN, usage: null, plan: null, email: null, accountKey: null };
+  ctx.mock.timers.tick(10 * 60_000);
+  const console = await get('["host_a","console"]');
+  assert.deepEqual([console.usage.status, console.usage.planLabel, console.usage.windows], ["ok", "API key", []]);
+  await t.harness.runCli(["show-usage", "work", "off"]);
+  assert.deepEqual((await list()).resources.map((r: any) => r.label), ["Console", "Console"]);
+  await assert.rejects(get('["host_a","work"]'), /no longer exists/);
+  await assert.rejects(get('["host_a","ghost"]'), /no longer exists/);
+  await assert.rejects(get("garbage"), /no longer exists/);
+  assert.match((await t.harness.runCli(["list"])).stdout ?? "", /work\tWork\t~\/.claude-work\thidden from Provider usage/);
+  assert.notEqual((await t.harness.runCli(["show-usage", "work", "maybe"])).exitCode, 0);
+
+  // Editing keeps the choice; secrets never reach any usage output.
+  assert.equal((await t.rpc("accounts_save", { id: "work", label: "Work", configDir: "~/.claude-work" })).showUsage, false);
+  const outputs = JSON.stringify([await list(), console, await t.rpc("accounts_list", null)]);
+  assert.ok(!outputs.includes(TOKEN) && !outputs.includes(API_KEY));
+
+  // Removing an account drops its saved usage.
+  await t.rpc("accounts_remove", { id: "work" });
+  assert.deepEqual(await t.bb.storage.kv.list("usage:work:"), []);
+  await t.harness.lifecycle.dispose();
+});
+
+test("usage refresh never re-asks a login Anthropic is throttling", async (ctx) => {
+  const t = setup();
+  await plugin(t.bb);
+  await t.rpc("accounts_save", { label: "Work", configDir: "~/.claude-work" });
+  const get = (refresh: boolean) => t.rpc("provider-usage.v1.getResource", { resourceId: '["host_a","work"]', refresh });
+  await get(false); // saved usage
+  ctx.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  ctx.mock.timers.tick(10 * 60_000);
+  t.login.current = { ...OK_LOGIN, usage: null, retryAfterSec: 3600 };
+  const throttled = await get(true);
+  assert.equal(throttled.usage.status, "ok"); // the saved usage
+  const checks = t.hostCalls.filter((c) => c.method === "checkProfile").length;
+  await get(true);
+  assert.equal(t.hostCalls.filter((c) => c.method === "checkProfile").length, checks);
   await t.harness.lifecycle.dispose();
 });

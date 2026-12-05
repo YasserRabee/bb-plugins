@@ -6,6 +6,7 @@
 // and the env resolver hands that profile to every Claude Code command.
 // Switching a started thread copies its transcript to the new account first,
 // and only with the user's consent.
+// Each profile is also a source for bb's Provider usage card (usage-source.ts).
 import { createHash } from "node:crypto";
 import {
   PluginCliError,
@@ -19,6 +20,15 @@ import { z } from "zod";
 import { hostContract, loginStatusSchema } from "./contract.ts";
 import { usageLine, type LoginStatus } from "./usage.ts";
 import {
+  measurementFor,
+  parseResourceId,
+  resourceId,
+  usageSourceContract,
+  type CheckOutcome,
+  type Measurement,
+  type SavedUsage,
+} from "./usage-source.ts";
+import {
   SYSTEM_PROFILE,
   expandHome,
   initialChoice,
@@ -26,6 +36,7 @@ import {
   normalizeToken,
   profileIdSchema,
   profileSchema,
+  showsUsage,
   slugify,
   threadChoiceSchema,
   type Profile,
@@ -78,6 +89,8 @@ export const rpcContract = defineRpcContract({
       // one slot: setting either replaces the other.
       token: z.string().trim().min(1).max(4096).nullable().optional(),
       apiKey: z.string().trim().min(1).max(4096).nullable().optional(),
+      // Omit to keep the current choice.
+      showUsage: z.boolean().optional(),
     }),
     output: profileSchema,
   },
@@ -123,6 +136,9 @@ export const rpcContract = defineRpcContract({
 });
 
 type Pending = { profileId: string; expiresAt: number };
+type CachedStatus = z.infer<typeof cachedStatusSchema>;
+/** The last check of one profile on one machine. */
+type HostStatus = { hostId: string; id: string; status: CachedStatus; nextAt: number; present: boolean };
 type WrapperCache = { wrapperPath: string; digest: string };
 
 // The version prefix rewrites wrappers written by an older wrapperScript.
@@ -133,9 +149,12 @@ export default async function plugin(bb: BbPluginApi) {
   const kv = bb.storage.kv;
   const host = bb.hosts.experimental_client({ contract: hostContract });
   const homes = new Map<string, string>();
-  // In memory: a restart only costs one re-check.
-  const statuses = new Map<string, { status: z.infer<typeof cachedStatusSchema>; nextAt: number }>();
+  // In memory, keyed by resourceId(hostId, profileId): a restart only costs one
+  // re-check. The last accepted usage per machine is also kept in kv (savedKey).
+  const hostStatuses = new Map<string, HostStatus>();
   const refreshing = new Set<string>();
+  const collecting = new Map<string, Promise<Measurement>>();
+  const savedKey = (id: string, hostId: string) => `usage:${id}:${hostId}`;
 
   const readProfiles = async () => (await kv.get<Profile[]>("profiles")) ?? [];
   const findProfile = async (id: string) =>
@@ -318,16 +337,18 @@ export default async function plugin(bb: BbPluginApi) {
     if (input.configDir === null && !hasToken) {
       throw new Error("An account needs a config dir, a token or API key, or both");
     }
-    if (secret !== undefined) statuses.delete(id); // a new secret makes the old status wrong
+    if (secret !== undefined) await forget(id); // a new secret makes the old status wrong
     if (secret === null) await kv.delete(`token:${id}`);
     else if (secret !== undefined) await kv.set(`token:${id}`, secret);
     const apiKey = secret === undefined ? existing?.apiKey === true && hasToken : typeof input.apiKey === "string";
+    const showUsage = input.showUsage ?? existing?.showUsage;
     const profile: Profile = {
       id,
       label: input.label,
       configDir: input.configDir,
       hasToken,
       ...(apiKey ? { apiKey: true } : {}),
+      ...(showUsage !== undefined ? { showUsage } : {}),
     };
     await kv.set("profiles", [...profiles.filter((p) => p.id !== id), profile]);
     changed();
@@ -339,7 +360,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!profiles.some((profile) => profile.id === id)) return false;
     await kv.set("profiles", profiles.filter((profile) => profile.id !== id));
     await kv.delete(`token:${id}`);
-    statuses.delete(id);
+    await forget(id);
     if ((await kv.get<string>("globalDefault")) === id) await kv.delete("globalDefault");
     const defaults = await readProjectDefaults();
     await kv.set(
@@ -367,59 +388,74 @@ export default async function plugin(bb: BbPluginApi) {
     changed();
   }
 
+  /** Check one profile on one machine and remember the answer. */
+  async function checkOn(target: { id: string; name?: string | null }, id: string, profile: Profile | null) {
+    const base = { hostId: target.id, hostName: target.name || target.id };
+    try {
+      const configDir = await configDirOn(target.id, profile);
+      // Write the wrapper first: the host checks the secret in its token file.
+      if (profile?.hasToken) await wrapperOn(target.id, profile);
+      const facts = await host.call(
+        "checkProfile",
+        { configDir, profileId: profile?.hasToken ? profile.id : null },
+        { hostId: target.id, signal: AbortSignal.timeout(25_000) },
+      );
+      const tokenOnly = profile !== null && profile.hasToken && profile.configDir === null;
+      const present = tokenOnly || (facts.exists && (facts.loggedIn || profile?.hasToken === true));
+      const rejected = facts.login.verified === "rejected";
+      const error = rejected
+        ? facts.login.note
+        : present
+          ? null
+          : facts.exists
+            ? "Not logged in"
+            : `${facts.configDir} does not exist on this machine`;
+      await record(target.id, id, facts.login, present);
+      return { ...base, ok: present && !rejected, configDir: facts.configDir, email: facts.email, error, login: facts.login };
+    } catch (cause) {
+      return { ...base, ok: false, configDir: null, email: null, error: errorText(cause), login: null };
+    }
+  }
+
   async function checkOnHosts(id: string) {
     const profile = id === SYSTEM_PROFILE ? null : await findProfile(id);
     if (id !== SYSTEM_PROFILE && profile === null) throw new Error(`No Claude account "${id}"`);
     const hosts = await bb.sdk.hosts.list();
-    return Promise.all(
-      hosts.map(async (target) => {
-        const base = { hostId: target.id, hostName: target.name ?? target.id };
-        try {
-          const configDir = await configDirOn(target.id, profile);
-          // Write the wrapper first: the host checks the secret in its token file.
-          if (profile?.hasToken) await wrapperOn(target.id, profile);
-          const facts = await host.call(
-            "checkProfile",
-            { configDir, profileId: profile?.hasToken ? profile.id : null },
-            { hostId: target.id, signal: AbortSignal.timeout(25_000) },
-          );
-          const tokenOnly = profile !== null && profile.hasToken && profile.configDir === null;
-          const present = tokenOnly || (facts.exists && (facts.loggedIn || profile?.hasToken === true));
-          const rejected = facts.login.verified === "rejected";
-          const error = rejected
-            ? facts.login.note
-            : present
-              ? null
-              : facts.exists
-                ? "Not logged in"
-                : `${facts.configDir} does not exist on this machine`;
-          return { ...base, ok: present && !rejected, configDir: facts.configDir, email: facts.email, error, login: facts.login };
-        } catch (cause) {
-          return { ...base, ok: false, configDir: null, email: null, error: errorText(cause), login: null };
-        }
-      }),
-    ).then((results) => {
-      remember(id, results.map((r) => r.login));
-      return results;
-    });
+    const results = await Promise.all(hosts.map((target) => checkOn(target, id, profile)));
+    changed({ status: id });
+    return results;
   }
 
-  /** Keep the most telling host's answer: accepted with usage, then accepted, then rejected. */
-  function remember(id: string, logins: (LoginStatus | null)[]) {
-    const rank = (l: LoginStatus) => (l.verified === "ok" ? (l.usage ? 3 : 2) : l.verified === "rejected" ? 1 : 0);
-    const best = logins.filter((l): l is LoginStatus => l !== null).sort((a, b) => rank(b) - rank(a))[0];
-    if (best === undefined) return;
+  async function record(hostId: string, id: string, login: LoginStatus, present: boolean) {
     const checkedAt = Date.now();
     // Honour a usage throttle's retry-after so watching never hammers Anthropic.
-    const nextAt = checkedAt + Math.max(STATUS_TTL_MS, (best.retryAfterSec ?? 0) * 1000);
-    statuses.set(id, { status: { ...best, checkedAt }, nextAt });
-    changed({ status: id });
+    const nextAt = checkedAt + Math.max(STATUS_TTL_MS, (login.retryAfterSec ?? 0) * 1000);
+    hostStatuses.set(resourceId(hostId, id), { hostId, id, status: { ...login, checkedAt }, nextAt, present });
+    if (id !== SYSTEM_PROFILE && login.verified === "ok" && login.usage !== null) {
+      await kv.set(savedKey(id, hostId), {
+        accountKey: login.accountKey,
+        planLabel: login.plan,
+        windows: login.usage,
+        observedAt: checkedAt,
+      } satisfies SavedUsage);
+    }
+  }
+
+  async function forget(id: string) {
+    for (const [key, entry] of hostStatuses) if (entry.id === id) hostStatuses.delete(key);
+    for (const key of await kv.list(`usage:${id}:`)) await kv.delete(key);
+  }
+
+  /** The most telling machine's answer: accepted with usage, then accepted, then rejected. */
+  function bestStatus(id: string): HostStatus | undefined {
+    const rank = (l: LoginStatus) => (l.verified === "ok" ? (l.usage ? 3 : 2) : l.verified === "rejected" ? 1 : 0);
+    return [...hostStatuses.values()].filter((entry) => entry.id === id).sort((a, b) => rank(b.status) - rank(a.status))[0];
   }
 
   async function refreshStale() {
     const ids = [SYSTEM_PROFILE, ...(await readProfiles()).map((p) => p.id)];
     for (const id of ids) {
-      if (refreshing.has(id) || (statuses.get(id)?.nextAt ?? 0) > Date.now()) continue;
+      if (refreshing.has(id) || (bestStatus(id)?.nextAt ?? 0) > Date.now()) continue;
       refreshing.add(id);
       void checkOnHosts(id)
         .catch((cause) => bb.log.warn(`status check for ${id} failed: ${errorText(cause)}`))
@@ -427,13 +463,94 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  const readSaved = async (id: string, hostId: string) => (await kv.get<SavedUsage>(savedKey(id, hostId))) ?? null;
+
+  /** Profiles shown in Provider usage, once per machine. Stored data only: no host or Anthropic calls. */
+  async function usageResources() {
+    const profiles = (await readProfiles()).filter(showsUsage);
+    if (profiles.length === 0) return [];
+    // Cloud sandboxes come and go and hold no config dirs.
+    const hosts = (await bb.sdk.hosts.list()).filter((target) => target.type !== "ephemeral");
+    const resources = [];
+    for (const target of hosts) {
+      for (const profile of profiles) {
+        const id = resourceId(target.id, profile.id);
+        const accountKey =
+          hostStatuses.get(id)?.status.accountKey ?? (await readSaved(profile.id, target.id))?.accountKey ?? null;
+        resources.push({
+          id,
+          accountKey,
+          providerId: PROVIDER_ID,
+          label: profile.label,
+          scope: { kind: "host" as const, hostId: target.id, hostName: target.name || target.id },
+        });
+      }
+    }
+    return resources;
+  }
+
+  async function usageOf(resource: string, refresh: boolean): Promise<Measurement> {
+    const gone = () => new Error("Usage resource no longer exists.");
+    const parsed = parseResourceId(resource);
+    const profile = parsed === null ? null : await findProfile(parsed.profileId);
+    if (parsed === null || profile === null || !showsUsage(profile)) throw gone();
+    const target = (await bb.sdk.hosts.list()).find((h) => h.id === parsed.hostId);
+    if (target === undefined) throw gone();
+    const kind = { apiKey: profile.apiKey === true };
+    if (target.status === "disconnected") {
+      const outcome: CheckOutcome = { login: null, present: false, error: "Machine is disconnected." };
+      return measurementFor(outcome, await readSaved(profile.id, target.id), kind);
+    }
+    const cached = hostStatuses.get(resource);
+    // refresh asks for a new check, but not while Anthropic throttles this login.
+    const throttled = cached?.status.retryAfterSec != null;
+    if (cached !== undefined && cached.nextAt > Date.now() && (!refresh || throttled)) {
+      return measurementFor({ login: cached.status, present: cached.present, error: null }, await readSaved(profile.id, target.id), kind);
+    }
+    let pending = collecting.get(resource);
+    if (pending === undefined) {
+      pending = (async () => {
+        const result = await checkOn(target, profile.id, profile);
+        changed({ status: profile.id });
+        const entry = result.login === null ? undefined : hostStatuses.get(resource);
+        const outcome: CheckOutcome = entry
+          ? { login: entry.status, present: entry.present, error: null }
+          : { login: null, present: false, error: result.error };
+        return measurementFor(outcome, await readSaved(profile.id, target.id), kind);
+      })().finally(() => collecting.delete(resource));
+      collecting.set(resource, pending);
+    }
+    return pending;
+  }
+
+  bb.rpc.register(
+    usageSourceContract,
+    {
+      "provider-usage.v1.listResources": async () => ({ resources: await usageResources() }),
+      "provider-usage.v1.getResource": ({ resourceId: id, refresh }) => usageOf(id, refresh),
+    },
+    {
+      experimental_discoverable: true,
+      experimental_description:
+        "Claude Profiles accounts for bb's Provider usage card: plan and 5h, weekly and per-model limits per account and machine.",
+    },
+  );
+
   bb.rpc.register(rpcContract, {
-    accounts_list: async () => ({
-      profiles: await readProfiles(),
-      globalDefault: (await kv.get<string>("globalDefault")) ?? null,
-      projectDefaults: await readProjectDefaults(),
-      status: Object.fromEntries([...statuses].map(([id, entry]) => [id, entry.status])),
-    }),
+    accounts_list: async () => {
+      const profiles = await readProfiles();
+      const status: Record<string, CachedStatus> = {};
+      for (const id of [SYSTEM_PROFILE, ...profiles.map((p) => p.id)]) {
+        const best = bestStatus(id);
+        if (best !== undefined) status[id] = best.status;
+      }
+      return {
+        profiles,
+        globalDefault: (await kv.get<string>("globalDefault")) ?? null,
+        projectDefaults: await readProjectDefaults(),
+        status,
+      };
+    },
     accounts_refresh_status: async () => {
       await refreshStale();
       return { ok: true as const };
@@ -486,7 +603,9 @@ export default async function plugin(bb: BbPluginApi) {
             const globalDefault = (await kv.get<string>("globalDefault")) ?? null;
             const projectDefaults = await readProjectDefaults();
             if (options.json) return json({ profiles, globalDefault, projectDefaults });
-            const lines = profiles.map((p) => `${p.id}\t${p.label}\t${describeProfile(p)}`);
+            const lines = profiles.map(
+              (p) => `${p.id}\t${p.label}\t${describeProfile(p)}\t${showsUsage(p) ? "in Provider usage" : "hidden from Provider usage"}`,
+            );
             lines.push(`global default: ${globalDefault ?? `${SYSTEM_PROFILE} (machine login)`}`);
             for (const [project, profileId] of Object.entries(projectDefaults)) {
               lines.push(`project ${project}: ${profileId}`);
@@ -525,6 +644,25 @@ export default async function plugin(bb: BbPluginApi) {
               ...(options["api-key"] ? { apiKey: options["api-key"] } : {}),
             });
             return options.json ? json(profile) : { exitCode: 0, stdout: `saved ${profile.id}\n` };
+          },
+        }),
+        "show-usage": cliCommand({
+          summary: "Show or hide an account in bb's Provider usage card",
+          positionals: [
+            { name: "id", description: "Account id", required: true },
+            { name: "state", description: "on or off", required: true },
+          ],
+          async run({ positionals }) {
+            const state = positionals.state;
+            if (state !== "on" && state !== "off") {
+              throw new PluginCliError(`expected on or off, got "${state}"`, { code: "invalid_state", hint: "Run `bb claude-profiles show-usage <id> on`." });
+            }
+            const profile = await findProfile(positionals.id);
+            if (profile === null) {
+              throw new PluginCliError(`no account "${positionals.id}"`, { code: "account_not_found", hint: "Run `bb claude-profiles list`." });
+            }
+            await saveProfile({ id: profile.id, label: profile.label, configDir: profile.configDir, showUsage: state === "on" });
+            return { exitCode: 0, stdout: `${profile.id}: ${state === "on" ? "shown in" : "hidden from"} Provider usage\n` };
           },
         }),
         remove: cliCommand({

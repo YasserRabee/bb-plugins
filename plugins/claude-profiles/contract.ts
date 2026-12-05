@@ -7,12 +7,14 @@ const usageWindowSchema = z.object({
   window: z.enum(["5h", "week"]),
   usedPercent: z.number(),
   resetsAt: z.string().nullable(),
+  model: z.string().optional(),
 });
 export const loginStatusSchema = z.object({
   verified: z.enum(["ok", "rejected", "unknown"]),
   note: z.string().nullable(),
   email: z.string().nullable(),
   plan: z.string().nullable(),
+  accountKey: z.string().nullable().default(null),
   usage: z.array(usageWindowSchema).nullable(),
   retryAfterSec: z.number().nullable(),
 });
