@@ -372,6 +372,9 @@ function ProfileForm({
   const [token, setToken] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [clearToken, setClearToken] = useState(false);
+  // null: follow the default (resolve.ts showsUsage): shown unless a token or API key is stored.
+  const [showUsage, setShowUsage] = useState<boolean | null>(initial?.showUsage ?? null);
+  const willHaveToken = token.trim() !== "" || apiKey.trim() !== "" || (initial?.hasToken === true && !clearToken);
   const [error, setError] = useState<string | null>(null);
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -382,6 +385,7 @@ function ProfileForm({
         configDir: configDir.trim() === "" ? null : configDir.trim(),
         ...(token.trim() !== "" ? { token: token.trim() } : clearToken ? { token: null } : {}),
         ...(apiKey.trim() !== "" ? { apiKey: apiKey.trim() } : {}),
+        ...(showUsage !== null ? { showUsage } : {}),
       });
       onDone();
     } catch (cause) {
@@ -414,6 +418,10 @@ function ProfileForm({
           Remove the stored {initial.apiKey ? "API key" : "token"}
         </label>
       ) : null}
+      <label className="flex items-center gap-2 text-xs text-muted-foreground">
+        <input type="checkbox" checked={showUsage ?? !willHaveToken} onChange={(e) => setShowUsage(e.target.checked)} />
+        Show in Provider usage
+      </label>
       {error !== null ? (
         <p role="alert" className="text-xs text-destructive">
           {error}

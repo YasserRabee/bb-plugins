@@ -1,13 +1,15 @@
 // bb-plugin-claude-profiles — the host entry. Runs on the machine that runs a
 // thread, so config dirs, token files, and transcripts are touched on the
 // right disk even for enrolled remote machines.
+import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, copyFile, mkdir, readdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
 import { hostContract } from "./contract.ts";
 import { secretEnvName, wrapperScript } from "./resolve.ts";
-import { parseProfile, parseUsage, type LoginStatus } from "./usage.ts";
+import { NO_LOGIN_NOTE, TOKEN_EXPIRED_NOTE, parseProfile, parseUsage, type LoginStatus } from "./usage.ts";
 
 export function defaultConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude");
@@ -26,6 +28,59 @@ async function isDir(path: string): Promise<boolean> {
   return (await stat(path).catch(() => null))?.isDirectory() ?? false;
 }
 
+/**
+ * Where Claude Code keeps a config dir's /login on macOS: a Keychain item
+ * named from CLAUDE_CONFIG_DIR exactly as Claude Code names it. `envDir` is
+ * the CLAUDE_CONFIG_DIR value Claude Code runs with, or undefined for none.
+ */
+export function keychainItem(envDir: string | undefined, user = process.env.USER) {
+  let account = user;
+  try {
+    account ||= userInfo().username;
+  } catch {
+    account = undefined;
+  }
+  const suffix = envDir ? `-${createHash("sha256").update(envDir.normalize("NFC")).digest("hex").slice(0, 8)}` : "";
+  return {
+    service: `Claude Code-credentials${suffix}`,
+    account: account && /^[a-zA-Z0-9._-]+$/.test(account) ? account : "claude-code-user",
+  };
+}
+
+export type KeychainReader = (item: { service: string; account: string }) => Promise<string | null>;
+
+/** `security find-generic-password -w`, no shell. Null when absent, refused, or not macOS. */
+export const readKeychain: KeychainReader = (item) =>
+  process.platform !== "darwin"
+    ? Promise.resolve(null)
+    : new Promise((resolve) => {
+        execFile(
+          "security",
+          ["find-generic-password", "-a", item.account, "-w", "-s", item.service],
+          { encoding: "utf8", timeout: 5_000 },
+          (error, stdout) => resolve(error ? null : stdout.trim() || null),
+        );
+      });
+
+type OAuthCredential = { secret: string; expiresAt: number | null };
+
+function oauthCredential(credentials: Record<string, unknown> | null): OAuthCredential | null {
+  const oauth = credentials?.claudeAiOauth as { accessToken?: unknown; expiresAt?: unknown } | undefined;
+  return typeof oauth?.accessToken === "string" && oauth.accessToken !== ""
+    ? { secret: oauth.accessToken, expiresAt: typeof oauth.expiresAt === "number" ? oauth.expiresAt : null }
+    : null;
+}
+
+function parseJsonObject(text: string | null): Record<string, unknown> | null {
+  if (text === null) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value !== null && typeof value === "object" ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
 const API = "https://api.anthropic.com";
 const OAUTH_HEADERS = { "anthropic-beta": "oauth-2025-04-20", "Content-Type": "application/json" };
 
@@ -38,8 +93,8 @@ export async function probeLogin(
   credential: { secret: string; expiresAt: number | null } | null,
   fetchImpl: typeof fetch = fetch,
 ): Promise<LoginStatus> {
-  const status: LoginStatus = { verified: "unknown", note: null, email: null, plan: null, usage: null, retryAfterSec: null };
-  if (credential === null) return { ...status, note: "No login found to check" };
+  const status: LoginStatus = { verified: "unknown", note: null, email: null, plan: null, accountKey: null, usage: null, retryAfterSec: null };
+  if (credential === null) return { ...status, note: NO_LOGIN_NOTE };
   const call = (path: string, headers: Record<string, string>) =>
     fetchImpl(`${API}${path}`, { headers, signal: AbortSignal.timeout(10_000) });
   try {
@@ -50,7 +105,7 @@ export async function probeLogin(
     }
     if (credential.expiresAt !== null && Date.now() >= credential.expiresAt) {
       // Claude Code refreshes it on its next run; refreshing here would rotate its tokens under it.
-      return { ...status, note: "Access token expired; Claude Code refreshes it on its next run" };
+      return { ...status, note: TOKEN_EXPIRED_NOTE };
     }
     const auth = { ...OAUTH_HEADERS, Authorization: `Bearer ${credential.secret}` };
     const profile = await call("/api/oauth/profile", auth);
@@ -69,11 +124,15 @@ export async function probeLogin(
 }
 
 /** Login facts the same way Claude Code finds them for a config dir. */
-export async function checkProfile(configDir: string | null, tokenFile: string | null = null, fetchImpl: typeof fetch = fetch) {
+export async function checkProfile(
+  configDir: string | null,
+  tokenFile: string | null = null,
+  fetchImpl: typeof fetch = fetch,
+  keychain: KeychainReader = readKeychain,
+) {
   const dir = configDir ?? defaultConfigDir();
   const isDefault = configDir === null && !process.env.CLAUDE_CONFIG_DIR?.trim();
-  const credentials = await readJson(join(dir, ".credentials.json"));
-  const oauth = credentials?.claudeAiOauth as { accessToken?: unknown; expiresAt?: unknown } | undefined;
+  const exists = await isDir(dir);
   const globalConfig =
     (await readJson(join(dir, ".config.json"))) ??
     (await readJson(isDefault ? join(homedir(), ".claude.json") : join(dir, ".claude.json")));
@@ -81,18 +140,19 @@ export async function checkProfile(configDir: string | null, tokenFile: string |
   const email = typeof account?.emailAddress === "string" ? account.emailAddress : null;
   // The wrapper's secret wins over the config dir's login, as it does in Claude Code.
   const secret = tokenFile === null ? null : (await readFile(tokenFile, "utf8").catch(() => "")).trim();
-  // shortcut: macOS keeps the config dir's login in the Keychain, so it isn't probed there; read it with `security` if Mac hosts need limits.
-  const credential = secret
-    ? { secret, expiresAt: null }
-    : typeof oauth?.accessToken === "string"
-      ? { secret: oauth.accessToken, expiresAt: typeof oauth.expiresAt === "number" ? oauth.expiresAt : null }
-      : null;
+  // The config dir's own login: its .credentials.json, else (macOS) the Keychain item
+  // Claude Code keeps for the CLAUDE_CONFIG_DIR it runs with.
+  const dirLogin = secret || !exists
+    ? null
+    : (oauthCredential(await readJson(join(dir, ".credentials.json"))) ??
+      oauthCredential(parseJsonObject(await keychain(keychainItem(configDir ?? process.env.CLAUDE_CONFIG_DIR)))));
+  const credential = secret ? { secret, expiresAt: null } : dirLogin;
   const login = await probeLogin(credential, fetchImpl);
   return {
     configDir: dir,
-    exists: await isDir(dir),
-    // macOS keeps the token in the keychain, so an account record counts too.
-    loggedIn: typeof oauth?.accessToken === "string" || email !== null,
+    exists,
+    // An account record counts too: with a token the config dir's login isn't read.
+    loggedIn: dirLogin !== null || email !== null,
     // With a token or API key the config dir's email belongs to another login: only trust Anthropic's answer.
     email: login.email ?? (secret ? null : email),
     login,

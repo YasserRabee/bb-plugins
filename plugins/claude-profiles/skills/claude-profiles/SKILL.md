@@ -30,6 +30,7 @@ echo "$TOKEN" | bb claude-profiles add <label> --token-stdin # token (never as a
 echo "$KEY" | bb claude-profiles add <label> --api-key-stdin  # Console API key, likewise
 bb claude-profiles add <label> --id <id> ...                 # update one
 bb claude-profiles check <id|system> [--json]                # live login check, plan, usage
+bb claude-profiles show-usage <id> <on|off>                  # list it in bb's Provider usage card
 bb claude-profiles default <id|system|none> [--project <project-id>]
 bb claude-profiles status [--thread <id>] [--json]
 bb claude-profiles use <id|system> [--thread <id>] [--confirm]
@@ -54,8 +55,15 @@ then `/login` on that machine. Do not run that for them.
 
 `check` asks Anthropic, on each machine, whether the account's login is
 accepted, and reports "revoked or expired" apart from missing files. For
-`/login` accounts it also shows the plan (Pro, Max 5x…) and the 5h and
-weekly usage, e.g. "82% of 5h · resets 14:00"; the pickers show the 5h line.
+`/login` accounts it also shows the plan (Pro, Max 5x…) and the 5h, weekly
+and per-model weekly usage, e.g. "82% of 5h · resets 14:00"; the pickers
+show the 5h line. On macOS the login is read from the Keychain item Claude
+Code keeps for that config dir.
+
+Accounts also appear in bb's Provider usage card (sidebar footer), once per
+machine. Config-dir accounts are shown by default; token and API key
+accounts are hidden (they report no usage). Change it only when the user
+asks, with `show-usage`.
 Setup-tokens show only accepted or revoked, and API keys have no such limits.
 When a thread hits a usage limit, run `check` on the other accounts and
 suggest one with room; switch only if the user agrees.

@@ -25,11 +25,13 @@ Code with that account's config folder, or a small wrapper that supplies its
 token or API key and clears any other Anthropic credential, so the machine's
 own login cannot win. Secrets stay on the bb server and never appear in the
 thread timeline. Usage and plan come from the same Anthropic endpoints Claude
-Code calls; setup-tokens and API keys don't report them. Without any
-accounts, threads use the machine's own Claude login as before.
+Code calls; setup-tokens and API keys don't report them. Accounts also show
+up in bb's Provider usage card, once per machine, with their 5h, weekly and
+per-model limits. Without any accounts, threads use the machine's own Claude
+login as before.
 
 ## Requirements
 
 Claude Code on each machine that runs threads. Usage and plan checks read a
-config folder's login on Linux and Windows; on macOS that login is kept in the
-Keychain and isn't checked.
+config folder's login from its credentials file, or on macOS from the
+Keychain item Claude Code keeps for that folder.
