@@ -275,9 +275,10 @@ export default async function plugin(bb: BbPluginApi) {
     if (profileId !== SYSTEM_PROFILE && (await findProfile(profileId)) === null) {
       throw new Error(`No Claude account "${profileId}"`);
     }
-    const current = await readChoice(threadId);
+    const sessionId = await sessionOf(threadId);
+    // A thread that ran before the plugin pinned it ran on the machine login.
+    const current = (await readChoice(threadId)) ?? (sessionId === null ? null : { profileId: SYSTEM_PROFILE });
     if (current?.profileId === profileId) return { status: "unchanged" as const, copied: 0 };
-    const sessionId = current === null ? null : await sessionOf(threadId);
     let copied = 0;
     if (current !== null && sessionId !== null) {
       if (!confirm) return { status: "needs-confirm" as const, copied: 0 };
