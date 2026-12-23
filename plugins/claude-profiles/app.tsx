@@ -134,6 +134,7 @@ function AccountSelect({
   defaultId,
   className,
   ariaLabel,
+  currentSuffix = " (default)",
 }: {
   accounts: Accounts | null;
   value: string | null;
@@ -142,6 +143,8 @@ function AccountSelect({
   defaultId: string;
   className?: string;
   ariaLabel: string;
+  /** Appended to the null item's label; " (default)" unless given. */
+  currentSuffix?: string;
 }) {
   const accountIds = [SYSTEM_PROFILE, ...(accounts?.profiles ?? []).map((p) => p.id)];
   // A removed default still gets its item, so null always has one.
@@ -149,7 +152,7 @@ function AccountSelect({
   const rpc = useRpc<typeof rpcContract>();
   const options = accountIds.map((id) => ({
     id: id === defaultId ? null : id,
-    label: id === defaultId ? `${labelOf(accounts, id)} (default)` : labelOf(accounts, id),
+    label: id === defaultId ? `${labelOf(accounts, id)}${currentSuffix}` : labelOf(accounts, id),
     status: statusText(accounts, id),
   }));
   const current = options.find((option) => option.id === value) ?? options.find((option) => option.id === null);
@@ -327,6 +330,49 @@ function NewThreadAccountPicker() {
           Set as default
         </button>
       ) : null}
+    </span>
+  );
+}
+
+// ---- Started-thread composer picker -----------------------------------------
+// Shows the account this thread runs on beside the send button and switches it
+// through the same consent dialog as the thread menu.
+
+function ThreadAccountPicker() {
+  const composer = useComposer();
+  const threadId = composer.scope.kind === "thread" ? composer.scope.threadId : null;
+  const providerId = composer.selection?.providerId;
+  const { rpc, accounts } = useAccounts();
+  const choices = useThreadChoices(threadId === null ? [] : [threadId]);
+  if (threadId === null || accounts === null || accounts.profiles.length === 0) return null;
+  if (providerId !== undefined && providerId !== "claude-code") return null;
+  // Not pinned yet: the thread ran before the plugin pinned it, on the machine login.
+  const current = choices[threadId]?.profileId ?? SYSTEM_PROFILE;
+  const choose = async (profileId: string | null) => {
+    const target = profileId ?? current;
+    if (target === current) return;
+    const result = await rpc.call("accounts_switch", { threadId, profileId: target, confirm: false });
+    if (result.status === "needs-confirm") {
+      setPendingSwitch({
+        threadId,
+        profileId: target,
+        fromLabel: labelOf(accounts, current),
+        toLabel: labelOf(accounts, target),
+      });
+    }
+  };
+  return (
+    <span className="inline-flex items-center gap-1" title="Claude account of this thread">
+      <Icon name="claude-profiles/accounts" className="size-3.5 text-muted-foreground" />
+      <AccountSelect
+        ariaLabel="Claude account of this thread"
+        accounts={accounts}
+        value={null}
+        onChange={(id) => void choose(id).catch(() => undefined)}
+        defaultId={current}
+        currentSuffix=""
+        className="h-7 max-w-44 border-transparent bg-transparent text-xs text-muted-foreground hover:text-foreground"
+      />
     </span>
   );
 }
@@ -663,5 +709,10 @@ export default definePluginApp((app) => {
     id: "claude-account",
     scopes: ["new-thread"],
     actions: [{ id: "account", component: NewThreadAccountPicker }],
+  });
+  app.composer.customize({
+    id: "claude-account-thread",
+    scopes: ["thread"],
+    actions: [{ id: "thread-account", component: ThreadAccountPicker }],
   });
 });

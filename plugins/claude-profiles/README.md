@@ -51,8 +51,8 @@ token or API key file and wrapper for each token account, in
 - `usage.ts`: parsing Anthropic's profile and usage answers, and the
   "82% of 5h · resets 14:00" label. Pure, so the app imports it too.
 - `app.tsx`: the Settings section, the thread menu's "Claude account" submenu
-  with its consent dialog, the Thread Info row, and the new-thread composer
-  picker.
+  with its consent dialog, the Thread Info row, and the account pickers in the
+  new-thread and started-thread composers.
 - `skills/claude-profiles/SKILL.md`: commands and rules injected into threads.
 
 ```sh

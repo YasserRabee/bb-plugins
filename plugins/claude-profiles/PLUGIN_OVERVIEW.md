@@ -12,6 +12,9 @@ project, a personal one for another, and a switch per thread when you need it.
 - **New-thread picker**: choose a different account for the thread you are
   about to start, with each account's remaining 5-hour limit beside it, or
   make it the project's default.
+- **Thread composer picker**: a started thread's composer shows the account it
+  runs on beside the send button; picking another switches it the same way
+  as the thread menu.
 - **Thread menu → Claude account**: switch a thread. If it already has a
   conversation, bb asks first, then copies the conversation to the new account
   so it continues where it left off.
