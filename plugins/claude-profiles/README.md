@@ -27,6 +27,18 @@ Keychain and is not checked. The server keeps the last answer in memory for
 3 minutes (longer if usage answered 429 with `retry-after`), and re-checks
 only while a picker is open or the Settings section is on screen.
 
+## Provider usage card
+
+The plugin publishes every account to bb's Provider usage card (sidebar
+footer, chart icon) through the `provider-usage.v1` contract. Pick
+**Claude Profiles** in the card's menu: one entry per account, the machine
+login first, named "<profile> · <email>", with its plan, 5-hour, weekly and
+per-model weekly windows. API-key profiles have no limits and are not listed.
+The card reads the same cached answer as the pickers. A stale answer is
+re-checked in the background, and the card's reload re-checks an account at
+most once a minute, never before a 429's `retry-after`. When a check is
+throttled, the card keeps the last windows it saw.
+
 ## Formerly claude-accounts
 
 This plugin was called `claude-accounts` up to 0.2.2. bb keeps a plugin's
@@ -50,6 +62,8 @@ token or API key file and wrapper for each token account, in
   config dirs.
 - `usage.ts`: parsing Anthropic's profile and usage answers, and the
   "82% of 5h · resets 14:00" label. Pure, so the app imports it too.
+- `usage-source.ts`: the `provider-usage.v1` source for bb's Provider usage
+  card (a copy of bb's contract and the mapping from a login check).
 - `app.tsx`: the Settings section, the thread menu's "Claude account" submenu
   with its consent dialog, the Thread Info row, and the new-thread composer
   picker.

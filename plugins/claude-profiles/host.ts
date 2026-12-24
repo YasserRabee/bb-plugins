@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { experimental_defineHostEntry } from "@get-bb/plugin-sdk";
 import { hostContract } from "./contract.ts";
 import { secretEnvName, wrapperScript } from "./resolve.ts";
-import { parseProfile, parseUsage, type LoginStatus } from "./usage.ts";
+import { NO_LOGIN_NOTE, parseProfile, parseUsage, type LoginStatus } from "./usage.ts";
 
 export function defaultConfigDir(): string {
   return process.env.CLAUDE_CONFIG_DIR?.trim() || join(homedir(), ".claude");
@@ -39,7 +39,7 @@ export async function probeLogin(
   fetchImpl: typeof fetch = fetch,
 ): Promise<LoginStatus> {
   const status: LoginStatus = { verified: "unknown", note: null, email: null, plan: null, usage: null, retryAfterSec: null };
-  if (credential === null) return { ...status, note: "No login found to check" };
+  if (credential === null) return { ...status, note: NO_LOGIN_NOTE };
   const call = (path: string, headers: Record<string, string>) =>
     fetchImpl(`${API}${path}`, { headers, signal: AbortSignal.timeout(10_000) });
   try {
