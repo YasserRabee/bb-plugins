@@ -264,3 +264,87 @@ test("check tells revoked logins from missing files, and caches status for the p
   assert.equal((await t.rpc("accounts_list", null)).status.bot, undefined);
   await t.harness.lifecycle.dispose();
 });
+
+test("publishes every non-API-key account to the Provider usage card", async (ctx) => {
+  const t = setup();
+  await plugin(t.bb);
+  await t.rpc("accounts_save", { label: "Work", configDir: "~/.claude-work" });
+  await t.rpc("accounts_save", { label: "CI", configDir: null, apiKey: API_KEY });
+  await t.rpc("accounts_save", { label: "Gone", configDir: "/missing" });
+
+  const list = await t.rpc("provider-usage.v1.listResources", {});
+  assert.equal(list.label, "Claude Profiles");
+  assert.deepEqual(
+    list.resources.map((r: any) => [r.id, r.label, r.providerId, r.scope.kind]),
+    [
+      ["system", "Machine login", "claude-code", "shared"],
+      ["work", "Work", "claude-code", "shared"],
+      ["gone", "Gone", "claude-code", "shared"],
+    ],
+  );
+
+  // Never checked: the first read checks it, and names it by profile and email.
+  const get = (resourceId: string, refresh = false) =>
+    t.rpc("provider-usage.v1.getResource", { resourceId, refresh });
+  const checks = () => t.hostCalls.filter((c) => c.method === "checkProfile");
+  const work = await get("work");
+  assert.equal(work.usage.status, "ok");
+  assert.equal(work.usage.accountEmail, "Work · me@example.com");
+  assert.deepEqual(work.usage.plan, { id: "max", multiplier: 5 });
+  assert.deepEqual(work.usage.windows, [
+    { kind: "five-hour", id: "five-hour", label: "Current session", usedPercent: 82, resetsAt: "2026-11-24T14:00:00.000Z", model: null, cost: null },
+  ]);
+  assert.equal(checks().length, 1);
+
+  // Cached reads and early reloads don't call Anthropic again.
+  ctx.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  await get("work");
+  await get("work", true);
+  assert.equal(checks().length, 1);
+
+  // A throttled reload keeps the last windows and their observation time.
+  ctx.mock.timers.tick(2 * 60_000);
+  const observedAt = work.observedAt;
+  t.login.current = { ...OK_LOGIN, usage: null, retryAfterSec: 60 };
+  const throttled = await get("work", true);
+  assert.equal(checks().length, 2);
+  assert.equal(throttled.usage.status, "ok");
+  assert.equal(throttled.observedAt, observedAt);
+  assert.equal(throttled.usage.windows[0].usedPercent, 82);
+
+  // Revoked and signed-out logins are usage states, not RPC failures.
+  t.login.current = { ...OK_LOGIN, verified: "rejected", note: "revoked", email: null, usage: null };
+  assert.equal((await get("gone")).usage.status, "expired");
+  t.login.current = { ...OK_LOGIN, verified: "unknown", note: "No login found to check", email: null, plan: null, usage: null };
+  assert.equal((await get("system")).usage.status, "unauthenticated");
+  assert.equal((await get("system")).usage.accountEmail, "Machine login");
+
+  await assert.rejects(get("ci"), /no longer exists/);
+  await t.harness.lifecycle.dispose();
+});
+
+test("parseUsage reads per-model weekly limits for the usage card", async () => {
+  const { parseUsage } = await import("./usage.ts");
+  const { toMeasurement } = await import("./usage-source.ts");
+  const resets = "2026-12-27T00:00:00Z";
+  const windows = parseUsage({
+    five_hour: { utilization: 40, resets_at: resets },
+    seven_day: { utilization: 10, resets_at: resets },
+    limits: [
+      { kind: "weekly_scoped", scope: { model: { display_name: "Fable" } }, percent: 42.4, resets_at: resets },
+      { kind: "other", percent: 5 },
+    ],
+  });
+  assert.deepEqual(windows?.[2], { window: "week", usedPercent: 42, resetsAt: "2026-12-27T00:00:00.000Z", model: "Fable" });
+  assert.equal(windows?.length, 3);
+  // The older shape still works.
+  assert.equal(parseUsage({ model_scoped: [{ display_name: "Opus", utilization: 7, resets_at: null }] })?.[0]?.model, "Opus");
+
+  const measured = toMeasurement("Work", { ...OK_LOGIN, usage: windows, checkedAt: 1 }, null);
+  assert.equal(measured.usage.status, "ok");
+  if (measured.usage.status === "ok") {
+    assert.deepEqual(measured.usage.windows[2], {
+      kind: "weekly", id: "weekly:fable", label: "Fable", usedPercent: 42, resetsAt: "2026-12-27T00:00:00.000Z", model: "fable", cost: null,
+    });
+  }
+});

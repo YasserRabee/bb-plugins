@@ -1,7 +1,8 @@
 // Pure parsing and labels for Anthropic's login, plan and usage responses.
 // No imports, so the app can value-import it without bundling zod or Node.
 
-export type UsageWindow = { window: "5h" | "week"; usedPercent: number; resetsAt: string | null };
+// model: set on a per-model weekly limit ("Fable"); absent for the all-models windows.
+export type UsageWindow = { window: "5h" | "week"; usedPercent: number; resetsAt: string | null; model?: string };
 
 /** What a live check learned about one account's credential. Never holds the credential. */
 export type LoginStatus = {
@@ -14,23 +15,51 @@ export type LoginStatus = {
   retryAfterSec: number | null;
 };
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
+/** The note of a check that found no credential at all: signed out, not an error. */
+export const NO_LOGIN_NOTE = "No login found to check";
+
+const isRecord =(value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
+
+const resetIso = (raw: unknown) =>
+  typeof raw === "string" && !Number.isNaN(Date.parse(raw)) ? new Date(raw).toISOString() : null;
+const percent = (value: number) => Math.max(0, Math.min(100, Math.round(value)));
 
 function usageWindow(raw: unknown, window: UsageWindow["window"]): UsageWindow | null {
   if (!isRecord(raw) || typeof raw.utilization !== "number" || !Number.isFinite(raw.utilization)) return null;
-  const resetsAt = typeof raw.resets_at === "string" && !Number.isNaN(Date.parse(raw.resets_at))
-    ? new Date(raw.resets_at).toISOString()
-    : null;
-  return { window, usedPercent: Math.max(0, Math.min(100, Math.round(raw.utilization))), resetsAt };
+  return { window, usedPercent: percent(raw.utilization), resetsAt: resetIso(raw.resets_at) };
 }
 
-/** `GET /api/oauth/usage`: the 5-hour and weekly windows; null when neither is there. */
+/** Per-model weekly limits: `limits[]` of kind weekly_scoped, else the older `model_scoped[]`. */
+function modelWindows(raw: Record<string, unknown>): UsageWindow[] {
+  const scoped = (Array.isArray(raw.limits) ? raw.limits : []).filter(isRecord).flatMap((limit) => {
+    const model = isRecord(limit.scope) && isRecord(limit.scope.model) ? limit.scope.model.display_name : null;
+    return limit.kind === "weekly_scoped" && typeof model === "string" && typeof limit.percent === "number"
+      ? [{ model, utilization: limit.percent, resetsAt: limit.resets_at }]
+      : [];
+  });
+  const entries = scoped.length > 0
+    ? scoped
+    : (Array.isArray(raw.model_scoped) ? raw.model_scoped : []).filter(isRecord).flatMap((entry) =>
+        typeof entry.display_name === "string" && typeof entry.utilization === "number"
+          ? [{ model: entry.display_name, utilization: entry.utilization, resetsAt: entry.resets_at }]
+          : [],
+      );
+  const seen = new Set<string>();
+  return entries.flatMap(({ model, utilization, resetsAt }) => {
+    const name = model.trim();
+    if (name === "" || !Number.isFinite(utilization) || seen.has(name.toLowerCase())) return [];
+    seen.add(name.toLowerCase());
+    return [{ window: "week" as const, usedPercent: percent(utilization), resetsAt: resetIso(resetsAt), model: name }];
+  });
+}
+
+/** `GET /api/oauth/usage`: the 5-hour, weekly and per-model weekly windows; null when none is there. */
 export function parseUsage(raw: unknown): UsageWindow[] | null {
   if (!isRecord(raw)) return null;
-  const windows = [usageWindow(raw.five_hour, "5h"), usageWindow(raw.seven_day, "week")].filter(
-    (w): w is UsageWindow => w !== null,
-  );
+  const windows = [usageWindow(raw.five_hour, "5h"), usageWindow(raw.seven_day, "week")]
+    .filter((w): w is UsageWindow => w !== null)
+    .concat(modelWindows(raw));
   return windows.length > 0 ? windows : null;
 }
 
@@ -65,6 +94,6 @@ function resetLabel(resetsAt: string, now: Date): string {
 
 /** "82% of 5h · resets 14:00" */
 export function usageLine(window: UsageWindow, now = new Date()): string {
-  const base = `${window.usedPercent}% of ${window.window}`;
+  const base = `${window.usedPercent}% of ${window.model ? `${window.model} ` : ""}${window.window}`;
   return window.resetsAt === null ? base : `${base} · resets ${resetLabel(window.resetsAt, now)}`;
 }

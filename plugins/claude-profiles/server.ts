@@ -18,6 +18,7 @@ import {
 import { z } from "zod";
 import { hostContract, loginStatusSchema } from "./contract.ts";
 import { usageLine, type LoginStatus } from "./usage.ts";
+import { registerUsageSource, toMeasurement, type LastUsage } from "./usage-source.ts";
 import {
   SYSTEM_PROFILE,
   expandHome,
@@ -37,6 +38,9 @@ const PROVIDER_ID = "claude-code";
 export const PENDING_TTL_MS = 2 * 60_000;
 /** A cached login status is refreshed after this long, and only while someone watches it. */
 export const STATUS_TTL_MS = 3 * 60_000;
+/** The usage card's reload re-checks an account at most this often. */
+export const FORCED_REFRESH_GAP_MS = 60_000;
+const SYSTEM_LABEL = "Machine login";
 /** Realtime channel; any change to profiles, defaults, or a thread's pick. */
 export const ACCOUNTS_CHANGED = "claude-profiles-changed";
 
@@ -135,7 +139,14 @@ export default async function plugin(bb: BbPluginApi) {
   const homes = new Map<string, string>();
   // In memory: a restart only costs one re-check.
   const statuses = new Map<string, { status: z.infer<typeof cachedStatusSchema>; nextAt: number }>();
-  const refreshing = new Set<string>();
+  const lastUsage = new Map<string, LastUsage>();
+  type HostCheck = z.infer<typeof hostCheckSchema>;
+  // One check per account at a time, shared by the accounts card and the usage card.
+  const inflight = new Map<string, Promise<HostCheck[]>>();
+  const forget = (id: string) => {
+    statuses.delete(id);
+    lastUsage.delete(id);
+  };
 
   const readProfiles = async () => (await kv.get<Profile[]>("profiles")) ?? [];
   const findProfile = async (id: string) =>
@@ -318,7 +329,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (input.configDir === null && !hasToken) {
       throw new Error("An account needs a config dir, a token or API key, or both");
     }
-    if (secret !== undefined) statuses.delete(id); // a new secret makes the old status wrong
+    if (secret !== undefined) forget(id); // a new secret makes the old status wrong
     if (secret === null) await kv.delete(`token:${id}`);
     else if (secret !== undefined) await kv.set(`token:${id}`, secret);
     const apiKey = secret === undefined ? existing?.apiKey === true && hasToken : typeof input.apiKey === "string";
@@ -339,7 +350,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (!profiles.some((profile) => profile.id === id)) return false;
     await kv.set("profiles", profiles.filter((profile) => profile.id !== id));
     await kv.delete(`token:${id}`);
-    statuses.delete(id);
+    forget(id);
     if ((await kv.get<string>("globalDefault")) === id) await kv.delete("globalDefault");
     const defaults = await readProjectDefaults();
     await kv.set(
@@ -413,19 +424,49 @@ export default async function plugin(bb: BbPluginApi) {
     // Honour a usage throttle's retry-after so watching never hammers Anthropic.
     const nextAt = checkedAt + Math.max(STATUS_TTL_MS, (best.retryAfterSec ?? 0) * 1000);
     statuses.set(id, { status: { ...best, checkedAt }, nextAt });
+    if (best.verified === "ok" && best.usage !== null) lastUsage.set(id, { usage: best.usage, at: checkedAt });
     changed({ status: id });
+  }
+
+  function refreshOne(id: string): Promise<HostCheck[]> {
+    const running = inflight.get(id);
+    if (running !== undefined) return running;
+    const check = checkOnHosts(id)
+      .catch((cause) => {
+        bb.log.warn(`status check for ${id} failed: ${errorText(cause)}`);
+        return [] as HostCheck[];
+      })
+      .finally(() => inflight.delete(id));
+    inflight.set(id, check);
+    return check;
   }
 
   async function refreshStale() {
     const ids = [SYSTEM_PROFILE, ...(await readProfiles()).map((p) => p.id)];
     for (const id of ids) {
-      if (refreshing.has(id) || (statuses.get(id)?.nextAt ?? 0) > Date.now()) continue;
-      refreshing.add(id);
-      void checkOnHosts(id)
-        .catch((cause) => bb.log.warn(`status check for ${id} failed: ${errorText(cause)}`))
-        .finally(() => refreshing.delete(id));
+      if (inflight.has(id) || (statuses.get(id)?.nextAt ?? 0) > Date.now()) continue;
+      void refreshOne(id);
     }
   }
+
+  registerUsageSource(bb, {
+    accounts: async () => [
+      { id: SYSTEM_PROFILE, label: SYSTEM_LABEL },
+      ...(await readProfiles()).filter((p) => p.apiKey !== true).map((p) => ({ id: p.id, label: p.label })),
+    ],
+    measure: async ({ id, label }, refresh) => {
+      const cached = statuses.get(id);
+      let checks: HostCheck[] = [];
+      if (cached === undefined) checks = await refreshOne(id);
+      else if (refresh) {
+        // A reload asks for fresh numbers, but never faster than Anthropic's retry-after allows.
+        const gap = Math.max(FORCED_REFRESH_GAP_MS, (cached.status.retryAfterSec ?? 0) * 1000);
+        if (Date.now() - cached.status.checkedAt >= gap) checks = await refreshOne(id);
+      } else if (cached.nextAt <= Date.now()) void refreshOne(id);
+      const failure = checks.find((c) => c.error !== null)?.error ?? null;
+      return toMeasurement(label, statuses.get(id)?.status ?? null, lastUsage.get(id) ?? null, failure);
+    },
+  });
 
   bb.rpc.register(rpcContract, {
     accounts_list: async () => ({

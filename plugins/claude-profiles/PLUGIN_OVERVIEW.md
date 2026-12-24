@@ -16,6 +16,9 @@ project, a personal one for another, and a switch per thread when you need it.
   conversation, bb asks first, then copies the conversation to the new account
   so it continues where it left off.
 - **Thread Info**: shows each thread's account and where it came from.
+- **Provider usage card** (sidebar footer): a **Claude Profiles** group with
+  every account's plan and 5-hour, weekly and per-model weekly limits side by
+  side, not only the machine's own login.
 - `bb claude-profiles` commands for the same things.
 
 ## How it works
